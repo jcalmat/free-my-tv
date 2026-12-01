@@ -63,6 +63,8 @@ final class HomeApps {
     static final int RECENTS = 8;
     /** A Home Assistant entity in the drawer (HomeAssistant): OK calls its service, nothing opens. */
     static final int HOME_ASSISTANT = 9;
+    /** A Philips Hue room in the drawer (Hue): OK opens its menu (on or off, its scenes), nothing opens. */
+    static final int HUE = 10;
     /** Image size of each card (16:9; on screen it shows up to ~330 px wide). */
     static final int TILE_W = 384, TILE_H = 216;
 
@@ -80,6 +82,7 @@ final class HomeApps {
         float logoScale = 1; // size tweak by eye (compact logos need more)
         boolean connected = true;
         HomeAssistant.Control control;   // HOME_ASSISTANT: the entity it shows and calls
+        Hue.Room room;                   // HUE: the room it shows and calls
 
         void setTile(Bitmap b) {
             tile = b;
@@ -360,6 +363,13 @@ final class HomeApps {
     static Item homeAssistant(HomeAssistant.Control ctl, String symbol) {
         Item it = shortcut(HOME_ASSISTANT, "ha:" + ctl.entity, ctl.name, symbol);
         it.control = ctl;
+        return it;
+    }
+
+    /** A Hue room tile in the drawer, named by the bridge (Hue.items). */
+    static Item hue(Hue.Room room) {
+        Item it = shortcut(HUE, "hue:" + room.id, room.name, "lightbulb");
+        it.room = room;
         return it;
     }
 

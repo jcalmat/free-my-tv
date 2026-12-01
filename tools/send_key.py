@@ -15,6 +15,9 @@ arrived (never for the key itself). Android 9 and newer: adb's `content write` i
                    Home Assistant > your profile > Security > Long-lived access tokens (a user of its own that isn't an
                    administrator is safest). Checked against home_assistant_url first, when it's set, with what each of
                    home_assistant_entities becomes on the TV.
+  hue_key          The key your Philips Hue bridge made for Free My TV: tools/hue_pair.py makes it (you press the
+                   bridge's button) and sends it with this tool. Checked against hue_bridge from config.properties
+                   first, which lists the rooms the TV will show.
 """
 import getpass
 import json
@@ -28,7 +31,7 @@ import urllib.error
 import urllib.request
 
 URI = 'content://io.freemytv.secrets/'
-NAMES = ('immich_api_key', 'home_assistant_token')
+NAMES = ('immich_api_key', 'home_assistant_token', 'hue_key')
 SERIAL = []   # -s <ip>:5555 once connected, so a phone or another TV on adb doesn't get in the way
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -173,7 +176,43 @@ def check_home_assistant(token):
     return None
 
 
-CHECKS = {'immich_api_key': check_immich, 'home_assistant_token': check_home_assistant}
+HUE_MAX = 8   # Hue.MAX: keep in step
+
+
+def check_hue(key):
+    """None if the bridge takes the key (and lists the rooms the TV will show), else why not; skipped without an address."""
+    server = prop('hue_bridge').rstrip('/')
+    if not server:
+        return None
+    opener = urllib.request.build_opener(NoRedirect)
+    try:
+        req = urllib.request.Request(f'{server}/api/{key}/groups', headers={'User-Agent': 'FreeMyTV'})
+        with opener.open(req, timeout=8) as r:
+            groups = json.load(r)
+    except urllib.error.HTTPError as e:
+        if 300 <= e.code < 400:
+            return f'The bridge answered with a redirect ({e.code}): give hue_bridge the address it moves to.'
+        return f'The bridge answered HTTP {e.code}.'
+    except Exception as e:
+        return f'Could not reach {server} from this computer ({e}). Send it anyway with --no-check.'
+    if isinstance(groups, list):   # the bridge answers 200 with an error list when the key isn't one of its own
+        return 'The bridge refused this key (unauthorized user).'
+    rooms = [g.get('name', '?') for _, g in sorted(groups.items(), key=lambda kv: int(kv[0]) if kv[0].isdigit() else 0)
+             if g.get('type') in ('Room', 'Zone')]
+    shown = [r for r in rooms]
+    wanted = [n.strip().lower() for n in prop('hue_rooms').split(',') if n.strip()]
+    if wanted:
+        shown = [r for n in wanted for r in rooms if r.lower() == n]
+    for room in shown[:HUE_MAX]:
+        print(f'  {room}')
+    for room in shown[HUE_MAX:]:
+        print(f'  {room}: left out (at most {HUE_MAX})')
+    if not shown:
+        print('  no room to show (check hue_rooms)')
+    return None
+
+
+CHECKS = {'immich_api_key': check_immich, 'home_assistant_token': check_home_assistant, 'hue_key': check_hue}
 
 
 def main():

@@ -205,7 +205,8 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
     // Holding OK on a card: a small menu (hide it, open the app, cancel) on its own layer, drawn only while it shows.
     private static final float MENU_W = 720, MENU_PAD = 44, MENU_INSET = 16, MENU_ROW = 76, MENU_STEP = 80, MENU_R = 36;
     private final Spring menu = new Spring(0.26f, 0.86f, 0), menuPick = new Spring(0.22f, 0.9f, 0);
-    private final String[] menuOptions = new String[3];
+    private String[] menuOptions = new String[3];
+    private Runnable[] menuRuns;   // a Hue room's menu: what each option does; null for a Continue Watching card's
     private final RectF menuPanel = new RectF();
     private final Set<String> hiddenNow = new HashSet<>();   // hidden this session (a reload already under way may not know)
     private boolean menuOpen;
@@ -2034,6 +2035,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         List<HomeApps.Item> list = HomeApps.orderedInputs(c);
         list.addAll(HomeApps.drawerShortcuts(c));
         list.addAll(HomeAssistant.items(c));   // empty unless configured and on in Home Settings
+        list.addAll(Hue.items(c));             // empty unless built with a bridge and its key sent
         return list;
     }
 
@@ -2045,7 +2047,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
             same = list.get(i).key.equals(drawerItems.get(i).key) && list.get(i).connected == drawerItems.get(i).connected;
         }
         int home = inputs;
-        while (home < list.size() && list.get(home).kind != HomeApps.HOME_ASSISTANT) home++;
+        while (home < list.size() && list.get(home).kind != HomeApps.HOME_ASSISTANT && list.get(home).kind != HomeApps.HUE) home++;
         drawerItems = list;
         drawerInputs = inputs;
         drawerHome = home;
@@ -2122,15 +2124,18 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
 
     private void readHome() {
         handler.removeCallbacks(homeTick);
-        if (!running || !drawerOpen || drawerHome >= drawerItems.size()) return;
+        // Hue's rooms are only known once the bridge has answered: with none yet, there is still something to read.
+        if (!running || !drawerOpen || drawerHome >= drawerItems.size() && !Hue.active()) return;
         HomeAssistant.refresh(getContext(), this::homeChanged);
-        handler.postDelayed(homeTick, HomeAssistant.REFRESH_MS);
+        Hue.refresh(getContext(), this::homeChanged);
+        handler.postDelayed(homeTick, Math.min(HomeAssistant.REFRESH_MS, Hue.REFRESH_MS));
     }
 
     /** A state or a name changed: the tiles are drawn again (and TalkBack reads the new state). */
     private void homeChanged() {
         // A cover shows once its class is read, and a garage door or a gate goes: then the tiles themselves change.
-        List<HomeApps.Item> tiles = HomeAssistant.itemsNow(getContext());
+        List<HomeApps.Item> tiles = new ArrayList<>(HomeAssistant.itemsNow(getContext()));
+        tiles.addAll(Hue.itemsNow(getContext()));
         boolean same = tiles.size() == drawerItems.size() - drawerHome;
         for (int i = 0; same && i < tiles.size(); i++) same = tiles.get(i).key.equals(drawerItems.get(drawerHome + i).key);
         if (!same) {
@@ -2141,6 +2146,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         for (int i = drawerHome; i < drawerItems.size(); i++) {
             HomeApps.Item it = drawerItems.get(i);
             if (it.control != null) it.label = it.control.name;
+            if (it.room != null) it.label = it.room.name;
         }
         drawerDirty = true;
         wake();
@@ -2153,6 +2159,52 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
             homeChanged();
         });
         homeChanged();   // a light shows its new state at once
+    }
+
+    /**
+     * OK on a Hue room: a menu with the room's switch first (so OK twice turns it on or off), then its scenes, as the
+     * Hue app lists them, then Cancel. It is the Continue Watching card's menu, with its options and what they do given here.
+     */
+    private void openHueMenu(HomeApps.Item it) {
+        final Hue.Room room = it.room;
+        if (room == null || menuOpen || menuTitlePaint == null) return;
+        List<String> labels = new ArrayList<>();
+        List<Runnable> runs = new ArrayList<>();
+        final Context c = getContext();
+        labels.add(room.on() ? Ui.tr("Turn off") : Ui.tr("Turn on"));
+        runs.add(() -> Hue.toggle(c, room, ok -> hueDone(ok)));
+        for (final Hue.Scene s : room.scenes) {
+            labels.add(s.name);
+            runs.add(() -> Hue.recall(c, room, s, ok -> hueDone(ok)));
+        }
+        labels.add(Ui.tr("Cancel"));
+        runs.add(null);
+        float width = (MENU_W - 2 * MENU_INSET - 56) * k;
+        TextPaint tp = new TextPaint(menuOptionPaint);
+        menuOptions = new String[labels.size()];
+        for (int i = 0; i < menuOptions.length; i++) {
+            menuOptions[i] = TextUtils.ellipsize(labels.get(i), tp, width, TextUtils.TruncateAt.END).toString();
+        }
+        menuRuns = runs.toArray(new Runnable[0]);
+        menuItem = null;
+        menuTitle = TextUtils.ellipsize(room.name, new TextPaint(menuTitlePaint), (MENU_W - 2 * MENU_PAD) * k,
+                TextUtils.TruncateAt.END).toString();
+        menuSub = "";
+        layoutMenu();
+        menuOpen = true;
+        menuIndex = 0;
+        menuPick.snap(0);
+        menu.target = 1;
+        menuLayer.setVisibility(VISIBLE);
+        menuLayer.invalidate();
+        wake();
+        click.open();
+        spoken.focusMoved();
+    }
+
+    private void hueDone(boolean ok) {
+        if (!ok) showToast(Ui.tr("Couldn't reach the Hue bridge."));
+        homeChanged();
     }
 
     /** Color for the drawer's text and symbols: dark by day, white at night. */
@@ -2222,7 +2274,8 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
             c.drawRoundRect(cell, r, r, fill);
         }
         boolean off = it.kind == HomeApps.INPUT && !it.connected
-                || it.kind == HomeApps.HOME_ASSISTANT && it.control != null && !it.control.on();
+                || it.kind == HomeApps.HOME_ASSISTANT && it.control != null && !it.control.on()
+                || it.kind == HomeApps.HUE && it.room != null && !it.room.on();
         int ink = blend(tone(off ? 0xFF8E8E93 : L_INK, off ? 0x6BFFFFFF : 0xF2FFFFFF), INK, f);
         Symbols.draw(getContext(), c, it.symbol, cx, cell.top + cell.height() * 0.4f, 34 * k * s, ink);
         drawerLabel.setColor(ink);
@@ -3371,6 +3424,10 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
             pressHome(it);
             return;
         }
+        if (it.kind == HomeApps.HUE) {
+            openHueMenu(it);
+            return;
+        }
         if (it.kind == HomeApps.ALL_APPS) {
             openSheet();
             return;
@@ -3969,6 +4026,9 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         if (it.kind == HomeApps.HOME_ASSISTANT && it.control != null && it.control.hasOnOff()) {
             return Ui.trf("{name}, {state}", "name", it.label, "state", it.control.on() ? Ui.tr("On") : Ui.tr("Off"));
         }
+        if (it.kind == HomeApps.HUE && it.room != null) {
+            return Ui.trf("{name}, {state}", "name", it.label, "state", it.room.on() ? Ui.tr("On") : Ui.tr("Off"));
+        }
         return it.label;
     }
 
@@ -4387,9 +4447,8 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         menuTitle = TextUtils.ellipsize(title, new TextPaint(menuTitlePaint), width, TextUtils.TruncateAt.END).toString();
         menuSub = menuItem.app == null ? "" : TextUtils.ellipsize(menuItem.app, new TextPaint(menuSubPaint), width,
                 TextUtils.TruncateAt.END).toString();
-        menuOptions[0] = Ui.tr("Hide from Continue Watching");
-        menuOptions[1] = Ui.tr("Open the app");
-        menuOptions[2] = Ui.tr("Cancel");
+        menuRuns = null;
+        menuOptions = new String[] {Ui.tr("Hide from Continue Watching"), Ui.tr("Open the app"), Ui.tr("Cancel")};
         layoutMenu();
         menuOpen = true;
         menuIndex = 0;
@@ -4404,7 +4463,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
 
     /** The panel, centered on the screen: title, the app's name (if known) and the three options. */
     private void layoutMenu() {
-        float rows = (MENU_PAD + 34 + (menuSub.isEmpty() ? 0 : 38) + 32 + 2 * MENU_STEP + MENU_ROW + MENU_INSET) * k;
+        float rows = (MENU_PAD + 34 + (menuSub.isEmpty() ? 0 : 38) + 32 + (menuOptions.length - 1) * MENU_STEP + MENU_ROW + MENU_INSET) * k;
         float left = (w - MENU_W * k) / 2, top = (h - rows) / 2;
         menuPanel.set(left, top, left + MENU_W * k, top + rows);
         menuOptionsTop = top + (MENU_PAD + 34 + (menuSub.isEmpty() ? 0 : 38) + 32) * k;
@@ -4481,6 +4540,17 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
     private void pickMenu() {
         WatchNext.Item it = menuItem;
         int choice = menuIndex;
+        if (menuRuns != null) {   // a Hue room's menu: the option runs, the last one (Cancel) has nothing to run
+            Runnable run = choice < menuRuns.length ? menuRuns[choice] : null;
+            closeMenu(false);
+            if (run != null) {
+                click.open();
+                run.run();
+            } else {
+                click.move();
+            }
+            return;
+        }
         closeMenu(false);
         if (it == null) return;
         if (choice == 0) {
@@ -4548,7 +4618,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         for (int i = 0; i < menuOptions.length; i++) {
             menuRow(i, tmp);
             float f = Ui.clamp(1 - Math.abs(pick - i));
-            int base = i == 0 ? tone(0xFFD70015, 0xFFFF6961) : ink;   // hiding is the destructive one: red
+            int base = i == 0 && menuRuns == null ? tone(0xFFD70015, 0xFFFF6961) : ink;   // hiding is the destructive one: red
             menuOptionPaint.setColor(Ui.alpha(blend(base, onPill, f), a));
             c.drawText(menuOptions[i], tmp.left + 28 * k, tmp.centerY() + Ui.halfCap(menuOptionPaint), menuOptionPaint);
         }

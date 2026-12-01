@@ -97,9 +97,10 @@ lan_server() {   # lan_server <key>: checks it; the host of an http:// one joins
 }
 lan_server immich_server
 lan_server home_assistant_url
+lan_server hue_bridge
 # Keys that would let another app on the TV into the user's own servers stay out of the APK: tools/send_key.py sends
 # them to the TV (Secrets).
-for key in immich_api_key home_assistant_token; do
+for key in immich_api_key home_assistant_token hue_key; do
   if [ -n "$(prop "$key" '')" ]; then
     echo "config.properties: $key isn't built into the app (any app on the TV could read it there)." >&2
     echo "Send it to the TV instead (python3 tools/send_key.py <TV IP> $key), then remove it here." >&2
@@ -107,6 +108,7 @@ for key in immich_api_key home_assistant_token; do
 done
 # Home Assistant: with an address and entities, Home Settings gets its Home Assistant row; without, no row at all.
 HA=false; [ -n "$(prop home_assistant_url '')" ] && [ -n "$(prop home_assistant_entities '')" ] && HA=true
+HUE=false; [ -n "$(prop hue_bridge '')" ] && HUE=true
 
 rm -rf out && mkdir -p out/gen/io/freemytv out/classes
 cat > out/gen/io/freemytv/Config.java <<EOF
@@ -134,6 +136,9 @@ final class Config {
     static final String HA_URL = "$(prop home_assistant_url '')";
     static final String HA_ENTITIES = "$(prop home_assistant_entities '')";
     static final boolean HOME_ASSISTANT = $HA;   // home_assistant_url and _entities set: Home Settings shows its row
+    static final String HUE_BRIDGE = "$(prop hue_bridge '')";
+    static final String HUE_ROOMS = "$(prop hue_rooms '')";
+    static final boolean HUE = $HUE;   // hue_bridge set: the drawer gets the Hue rooms once the key is sent
     static final boolean DISABLE_ASSISTANT = $ASSIST;
     static final boolean SHOW_CRYPTO = $CRYPTO;
     static final boolean HIDE_ANIMATION = $ANIMATION;
