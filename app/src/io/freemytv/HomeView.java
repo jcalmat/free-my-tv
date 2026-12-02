@@ -24,6 +24,7 @@ import android.graphics.Canvas;
 import android.graphics.LinearGradient;
 import android.graphics.Paint;
 import android.graphics.Rect;
+import android.graphics.RadialGradient;
 import android.graphics.RectF;
 import android.graphics.Shader;
 import android.hardware.usb.UsbManager;
@@ -206,6 +207,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
     private static final float MENU_W = 720, MENU_PAD = 44, MENU_INSET = 16, MENU_ROW = 76, MENU_STEP = 80, MENU_R = 36;
     private final Spring menu = new Spring(0.26f, 0.86f, 0), menuPick = new Spring(0.22f, 0.9f, 0);
     private String[] menuOptions = new String[3];
+    private Hue.Room menuRoom;   // the room whose menu is open (its lit dot), null otherwise
     private Runnable[] menuRuns;   // a Hue room's menu: what each option does; null for a Continue Watching card's
     private final RectF menuPanel = new RectF();
     private final Set<String> hiddenNow = new HashSet<>();   // hidden this session (a reload already under way may not know)
@@ -296,6 +298,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
     private int drawerInputs;          // how many leading items are inputs (the rest are shortcuts)
     private int drawerHome;            // where the Home Assistant tiles start (the list's size without them)
     private Spring[] drawerFocus = new Spring[0];
+    private Spring[] drawerLit = new Spring[0];   // a lit Hue room's warm glow, eased in and out (1 = lit)
     private RectF[] drawerRects = new RectF[0];
     private final RectF weatherCard = new RectF(), quotesCard = new RectF();
     private final Spring drawer = new Spring(0.46f, 0.92f, 0);
@@ -354,6 +357,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
     private final Paint sheen = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint veil = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint glow = new Paint(Paint.ANTI_ALIAS_FLAG);   // a lit Hue tile's warm light
     private final Paint tileFill = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final RectF tmp = new RectF(), cell = new RectF(), screen = new RectF();
     private final TextPaint fitPaint = new TextPaint();
@@ -1017,7 +1021,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         }
         if (topMoving) status.invalidate();
         heroMoving |= topMoving | cardsMoving;
-        boolean drawerItemsMoving = step(drawerFocus, dt);
+        boolean drawerItemsMoving = step(drawerFocus, dt) | step(drawerLit, dt);
         boolean gridMoving = step(gridFocus, dt) | scroll.step(dt);
         boolean drawerMoving = drawer.step(dt);
         boolean sheetMoving = sheet.step(dt);
@@ -2053,27 +2057,47 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         drawerHome = home;
         if (drawerFocus.length != list.size()) {
             drawerFocus = new Spring[list.size()];
+            drawerLit = new Spring[list.size()];
             drawerRects = new RectF[list.size()];
             for (int i = 0; i < drawerFocus.length; i++) {
                 drawerFocus[i] = new Spring(0.28f, 0.85f, 0);
+                drawerLit[i] = new Spring(0.5f, 0.9f, litNow(list.get(i)));
                 drawerRects[i] = new RectF();
             }
             drawerIndex = Math.min(drawerIndex, Math.max(0, list.size() - 1));
             retarget(true);
         }
         layoutDrawer();
+        aimLit();
         if (!same) drawerDirty = true;
+    }
+
+    private static float litNow(HomeApps.Item it) {
+        return it.kind == HomeApps.HUE && it.room != null && it.room.on() ? 1 : 0;
+    }
+
+    /** Eases each Hue tile's glow toward its room's state (a room that comes on or goes off fades, it doesn't jump). */
+    private void aimLit() {
+        for (int i = 0; i < drawerItems.size() && i < drawerLit.length; i++) drawerLit[i].target = litNow(drawerItems.get(i));
+    }
+
+    /** Where the Hue tiles start: after the Home Assistant ones (the list's end when there are none). */
+    private int hueStart() {
+        int i = drawerHome;
+        while (i < drawerItems.size() && drawerItems.get(i).kind != HomeApps.HUE) i++;
+        return i;
     }
 
     private void layoutDrawer() {
         int n = drawerItems.size();
         float left = MARGIN * k, right = CONTENT_R * k;
         float gap = 18 * k, groupGap = 56 * k;
-        int groups = Math.max(1, (drawerInputs > 0 ? 1 : 0) + (drawerHome > drawerInputs ? 1 : 0) + (n > drawerHome ? 1 : 0));
+        int hue = hueStart();
+        int groups = Math.max(1, (drawerInputs > 0 ? 1 : 0) + (drawerHome > drawerInputs ? 1 : 0) + (hue > drawerHome ? 1 : 0) + (n > hue ? 1 : 0));
         float tw = Math.min(230 * k, (right - left - Math.max(0, n - groups) * gap - (groups - 1) * groupGap) / Math.max(1, n));
         float x = left, top = ROW_TOP * k;
         for (int i = 0; i < n; i++) {
-            if ((i == drawerInputs || i == drawerHome) && i > 0) x += groupGap - gap;
+            if ((i == drawerInputs || i == drawerHome || i == hue) && i > 0) x += groupGap - gap;
             drawerRects[i].set(x, top, x + tw, top + ROW_H * k);
             snap(drawerRects[i]);
             x += tw + gap;
@@ -2143,6 +2167,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
             list.addAll(tiles);
             setDrawerItems(list);
         }
+        aimLit();
         for (int i = drawerHome; i < drawerItems.size(); i++) {
             HomeApps.Item it = drawerItems.get(i);
             if (it.control != null) it.label = it.control.name;
@@ -2186,6 +2211,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
             menuOptions[i] = TextUtils.ellipsize(labels.get(i), tp, width, TextUtils.TruncateAt.END).toString();
         }
         menuRuns = runs.toArray(new Runnable[0]);
+        menuRoom = room;
         menuItem = null;
         menuTitle = TextUtils.ellipsize(room.name, new TextPaint(menuTitlePaint), (MENU_W - 2 * MENU_PAD) * k,
                 TextUtils.TruncateAt.END).toString();
@@ -2244,7 +2270,9 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         float titleBase = ROW_TITLE * k;
         if (drawerInputs > 0) c.drawText(Ui.tr("Inputs"), drawerRects[0].left + 4 * k, titleBase, rowTitle);
         if (drawerInputs < drawerHome) c.drawText(Ui.tr("Shortcuts"), drawerRects[drawerInputs].left + 4 * k, titleBase, rowTitle);
-        if (drawerHome < drawerItems.size()) c.drawText("Home Assistant", drawerRects[drawerHome].left + 4 * k, titleBase, rowTitle);
+        int hue = hueStart();
+        if (drawerHome < hue) c.drawText("Home Assistant", drawerRects[drawerHome].left + 4 * k, titleBase, rowTitle);
+        if (hue < drawerItems.size()) c.drawText("Philips Hue", drawerRects[hue].left + 4 * k, titleBase, rowTitle);
         int top = -1;
         for (int i = 0; i < drawerItems.size(); i++) if (drawerFocus[i].value > 0.02f && (top < 0 || drawerFocus[i].value > drawerFocus[top].value)) top = i;
         for (int i = 0; i < drawerItems.size(); i++) if (i != top) drawDrawerTile(c, i);
@@ -2273,11 +2301,19 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
             fill.setColor(Ui.alpha(WHITE, f));
             c.drawRoundRect(cell, r, r, fill);
         }
+        float lit = i < drawerLit.length ? Ui.clamp(drawerLit[i].value) : 0;
+        if (lit > 0.01f) {   // a lit Hue room: a warm light spilling from behind its bulb
+            glow.setShader(new RadialGradient(cx, cell.top + cell.height() * 0.4f, cell.width() * 0.62f,
+                    new int[]{Ui.alpha(0xFFFFB347, 0.55f * lit * (1 - 0.5f * f)), Ui.alpha(0xFFFFB347, 0)}, null, Shader.TileMode.CLAMP));
+            c.drawRoundRect(cell, r, r, glow);
+            glow.setShader(null);
+        }
         boolean off = it.kind == HomeApps.INPUT && !it.connected
                 || it.kind == HomeApps.HOME_ASSISTANT && it.control != null && !it.control.on()
                 || it.kind == HomeApps.HUE && it.room != null && !it.room.on();
         int ink = blend(tone(off ? 0xFF8E8E93 : L_INK, off ? 0x6BFFFFFF : 0xF2FFFFFF), INK, f);
-        Symbols.draw(getContext(), c, it.symbol, cx, cell.top + cell.height() * 0.4f, 34 * k * s, ink);
+        int symInk = lit > 0.01f ? blend(ink, 0xFFE8890C, lit) : ink;   // the bulb turns amber with the room
+        Symbols.draw(getContext(), c, it.symbol, cx, cell.top + cell.height() * 0.4f, 34 * k * s, symInk);
         drawerLabel.setColor(ink);
         drawerLabel.setTextSize(23 * k * s);
         float room = cell.width() - 16 * k, wide = drawerLabel.measureText(it.label);
@@ -4448,6 +4484,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         menuSub = menuItem.app == null ? "" : TextUtils.ellipsize(menuItem.app, new TextPaint(menuSubPaint), width,
                 TextUtils.TruncateAt.END).toString();
         menuRuns = null;
+        menuRoom = null;
         menuOptions = new String[] {Ui.tr("Hide from Continue Watching"), Ui.tr("Open the app"), Ui.tr("Cancel")};
         layoutMenu();
         menuOpen = true;
@@ -4608,6 +4645,17 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
             menuSubPaint.setColor(Ui.alpha(tone(L_DIM, 0xFF98989D), a));
             c.drawText(menuSub, x, y + 38 * k, menuSubPaint);
         }
+        if (menuRoom != null) {   // a Hue room: a dot beside its name, amber and glowing when a light is on
+            float dx = menuPanel.right - MENU_PAD * k - 10 * k, dy = y - 12 * k;
+            if (menuRoom.on()) {
+                glow.setShader(new RadialGradient(dx, dy, 26 * k, new int[]{Ui.alpha(0xFFFFB347, 0.6f * a), Ui.alpha(0xFFFFB347, 0)},
+                        null, Shader.TileMode.CLAMP));
+                c.drawCircle(dx, dy, 26 * k, glow);
+                glow.setShader(null);
+            }
+            fill.setColor(Ui.alpha(menuRoom.on() ? 0xFFFFA726 : tone(0xFFC7C7CC, 0xFF636366), a));
+            c.drawCircle(dx, dy, 9 * k, fill);
+        }
         // The focus pill slides between the options.
         float rowR = (MENU_R - MENU_INSET) * k, pick = menuPick.value;
         menuRow(0, tmp);
@@ -4621,6 +4669,14 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
             int base = i == 0 && menuRuns == null ? tone(0xFFD70015, 0xFFFF6961) : ink;   // hiding is the destructive one: red
             menuOptionPaint.setColor(Ui.alpha(blend(base, onPill, f), a));
             c.drawText(menuOptions[i], tmp.left + 28 * k, tmp.centerY() + Ui.halfCap(menuOptionPaint), menuOptionPaint);
+        }
+        if (menuRoom != null) {   // thin rules: the switch, then the scenes, then Cancel
+            fill.setColor(Ui.alpha(tone(0x1A000000, 0x26FFFFFF), a));
+            for (int i = 0; i < menuOptions.length - 1; i += Math.max(1, menuOptions.length - 2)) {
+                menuRow(i, tmp);
+                float ly = tmp.bottom + (MENU_STEP - MENU_ROW) * k / 2;
+                c.drawRect(tmp.left + 28 * k, ly - k / 2, tmp.right - 28 * k, ly + k / 2, fill);
+            }
         }
         c.restore();
     }
